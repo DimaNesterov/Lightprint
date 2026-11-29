@@ -19,17 +19,40 @@ public struct CaptureRecord: Codable, Identifiable, Equatable, Sendable {
     public var date: Date
     public var whiteBalanceKelvin: Float
     public var voxels: [SurfaceVoxel]
-    /// Luminance of each marked source as the camera saw it during the scan (90th percentile, same units as
-    /// surface radiance). Sources marked after the scan are missing here.
+    /// Brightness of each marked source as the camera saw it during the scan, same units as surface radiance:
+    /// the median of a window's samples, the 90th percentile of a lamp's (older captures: the 90th percentile of
+    /// both). Sources marked after the scan are missing here.
     public var sourceLuminance: [UUID: Float]
+    /// Colour of each source during the scan: mean linear RGB of its unsaturated samples.
+    public var sourceColor: [UUID: Vec3]
+    /// Share of each source's samples that were saturated (its brightness is then only a lower bound).
+    public var sourceClipped: [UUID: Float]
 
     public init(id: UUID = UUID(), date: Date, whiteBalanceKelvin: Float, voxels: [SurfaceVoxel],
-                sourceLuminance: [UUID: Float] = [:]) {
+                sourceLuminance: [UUID: Float] = [:], sourceColor: [UUID: Vec3] = [:],
+                sourceClipped: [UUID: Float] = [:]) {
         self.id = id
         self.date = date
         self.whiteBalanceKelvin = whiteBalanceKelvin
         self.voxels = voxels
         self.sourceLuminance = sourceLuminance
+        self.sourceColor = sourceColor
+        self.sourceClipped = sourceClipped
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, date, whiteBalanceKelvin, voxels, sourceLuminance, sourceColor, sourceClipped
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        date = try c.decode(Date.self, forKey: .date)
+        whiteBalanceKelvin = try c.decode(Float.self, forKey: .whiteBalanceKelvin)
+        voxels = try c.decode([SurfaceVoxel].self, forKey: .voxels)
+        sourceLuminance = try c.decodeIfPresent([UUID: Float].self, forKey: .sourceLuminance) ?? [:]
+        sourceColor = try c.decodeIfPresent([UUID: Vec3].self, forKey: .sourceColor) ?? [:]
+        sourceClipped = try c.decodeIfPresent([UUID: Float].self, forKey: .sourceClipped) ?? [:]
     }
 
     public func transformed(by t: RigidTransform) -> CaptureRecord {

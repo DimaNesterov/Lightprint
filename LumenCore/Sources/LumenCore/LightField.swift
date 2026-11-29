@@ -275,12 +275,41 @@ public enum LightFieldBuilder {
         }
     }
 
+    /// The light of one capture before it goes into a volume: rays of direct light and the ambient level.
+    public struct CaptureLight: Sendable {
+        public var rays: [LightRay]
+        /// Ambient energy density relative to a unit cell (`ambientGain` × the capture's median luminance).
+        public var ambientLevel: Float
+        public var ambientColor: Vec3
+
+        public init(rays: [LightRay], ambientLevel: Float, ambientColor: Vec3) {
+            self.rays = rays
+            self.ambientLevel = ambientLevel
+            self.ambientColor = ambientColor
+        }
+    }
+
     /// Light volume of one capture: bundled rays from sources to lit surfaces + uniform ambient light.
     public static func volume(for capture: CaptureRecord, sources: [LightSource], bounds: (min: Vec3, max: Vec3),
                               dayScale: Float, law: LightLaw) -> LightVolume {
+        volume(of: light(for: capture, sources: sources, dayScale: dayScale, law: law), bounds: bounds, law: law)
+    }
+
+    public static func volume(of light: CaptureLight, bounds: (min: Vec3, max: Vec3), law: LightLaw) -> LightVolume {
         var volume = emptyVolume(bounds: bounds, law: law)
+        for ray in light.rays {
+            volume.depositBeam(from: ray.from, to: ray.to, startRadius: ray.startRadius, endRadius: ray.endRadius,
+                               energyPerMetre: ray.energyPerMetre, color: ray.color)
+        }
+        volume.addEverywhere(light.ambientLevel * volume.cell * volume.cell * volume.cell * 40, color: light.ambientColor)
+        return volume
+    }
+
+    /// Rays and ambient light of one capture.
+    public static func light(for capture: CaptureRecord, sources: [LightSource], dayScale: Float,
+                             law: LightLaw) -> CaptureLight {
         let voxels = capture.voxels
-        guard !voxels.isEmpty else { return volume }
+        guard !voxels.isEmpty else { return CaptureLight(rays: [], ambientLevel: 0, ambientColor: Vec3(1, 1, 1)) }
 
         let lum = voxels.map { Colorimetry.luminance($0.radiance) * dayScale }
         let kelvin = voxels.map { Colorimetry.kelvin(ofLinearRGB: $0.radiance, whiteBalanceKelvin: capture.whiteBalanceKelvin) }
@@ -288,41 +317,44 @@ public enum LightFieldBuilder {
         let median = lum.sorted()[lum.count / 2]
 
         // How bright each source itself is in this capture, and whether it shines at all.
-        let brightness = sourceLuminance(capture, sources: sources).map { $0 * dayScale }
-        let emits = brightness.map { $0 > 0 && $0 >= law.sourceThreshold * median }
+        let measured = measurements(capture, sources: sources).map {
+            SourceMeasurement(level: $0.level * dayScale, color: $0.color, clipped: $0.clipped)
+        }
+        let emits = measured.map { $0.level > 0 && $0.level >= law.sourceThreshold * median }
 
-        // Direct light: every lit surface cell is split between the shining sources that can explain it,
+        // Direct light: every lit surface cell is split between the shining sources by physics (`LightSplit`),
         // then each source's share is bundled into discrete rays. Light no shining source explains gets no rays.
+        var rays: [LightRay] = []
         if emits.contains(true) {
-            var targets = [[LitTarget]](repeating: [], count: sources.count)
-            var weights = [Float](repeating: 0, count: sources.count)
-            for v in 0..<voxels.count {
-                let excess = lum[v] - law.litThreshold * median
-                guard excess > 0 else { continue }
-                let p = voxels[v].position
-                if sources.contains(where: { $0.contains(p) }) { continue }   // the source itself
-                var total: Float = 0
-                for (s, source) in sources.enumerated() {
-                    guard emits[s] else {
-                        weights[s] = 0
-                        continue
-                    }
-                    let d2 = max(p.distance(to: source.center).squared, 0.05)
-                    weights[s] = brightness[s] * source.area / d2
-                    total += weights[s]
-                }
-                guard total > 0 else { continue }
-                for s in 0..<sources.count {
-                    let share = weights[s] / total
+            var lit: [Int] = []
+            var excess: [Float] = []
+            for v in voxels.indices {
+                let e = lum[v] - law.litThreshold * median
+                guard e > 0 else { continue }
+                if sources.contains(where: { $0.contains(voxels[v].position) }) { continue }   // the source itself
+                lit.append(v)
+                excess.append(e)
+            }
+            let split = LightSplit.split(positions: voxels.map(\.position), radiance: voxels.map(\.radiance),
+                                         luminance: lum, lit: lit, sources: sources, shining: emits,
+                                         measurements: measured)
+            let single = emits.filter { $0 }.count == 1
+            let n = sources.count
+            var targets = [[LitTarget]](repeating: [], count: n)
+            for (i, v) in lit.enumerated() {
+                for s in 0..<n {
+                    let share = split.shares[i * n + s]
                     guard share >= 0.05 else { continue }
-                    targets[s].append(LitTarget(position: p, energy: law.beamGain * excess * share, color: colors[v]))
+                    let color = single ? colors[v]
+                        : Colorimetry.displayColor(kelvin: Colorimetry.kelvin(ofLinearRGB: split.colors[i * n + s],
+                                                                              whiteBalanceKelvin: capture.whiteBalanceKelvin),
+                                                   referenceKelvin: law.referenceKelvin, spanMired: law.spanMired)
+                    targets[s].append(LitTarget(position: voxels[v].position, energy: law.beamGain * excess[i] * share,
+                                                color: color))
                 }
             }
             for (s, source) in sources.enumerated() where !targets[s].isEmpty {
-                for ray in bundledRays(source: source, targets: targets[s], law: law) {
-                    volume.depositBeam(from: ray.from, to: ray.to, startRadius: ray.startRadius, endRadius: ray.endRadius,
-                                       energyPerMetre: ray.energyPerMetre, color: ray.color)
-                }
+                rays.append(contentsOf: bundledRays(source: source, targets: targets[s], law: law))
             }
         }
 
@@ -330,8 +362,7 @@ public enum LightFieldBuilder {
         let medianKelvin = kelvin.sorted()[kelvin.count / 2]
         let ambientColor = Colorimetry.displayColor(kelvin: medianKelvin, referenceKelvin: law.referenceKelvin,
                                                     spanMired: law.spanMired)
-        volume.addEverywhere(law.ambientGain * median * volume.cell * volume.cell * volume.cell * 40, color: ambientColor)
-        return volume
+        return CaptureLight(rays: rays, ambientLevel: law.ambientGain * median, ambientColor: ambientColor)
     }
 
     /// How bright each source itself is in a capture (same units as surface luminance): measured from the camera
@@ -345,6 +376,16 @@ public enum LightFieldBuilder {
                 .sorted()
             guard !own.isEmpty else { return 0 }
             return own[Int(Float(own.count - 1) * 0.9)]
+        }
+    }
+
+    /// Each source as the camera saw it in a capture: brightness, colour and how much of it was clipped.
+    /// Older captures have no colour and are taken as unclipped.
+    public static func measurements(_ capture: CaptureRecord, sources: [LightSource]) -> [SourceMeasurement] {
+        let levels = sourceLuminance(capture, sources: sources)
+        return sources.indices.map { s in
+            SourceMeasurement(level: levels[s], color: capture.sourceColor[sources[s].id],
+                              clipped: capture.sourceClipped[sources[s].id] ?? 0)
         }
     }
 
@@ -519,25 +560,29 @@ public enum LightFieldBuilder {
     }
 
     /// The whole day: one layer per capture (sorted by time), one shared quantum.
-    /// Two passes so that only one volume lives in memory at a time: first the day's total energy
-    /// (which fixes the quantum), then each volume again for sampling.
+    /// The light of every capture is worked out once; its volume is then built twice so that only one volume
+    /// lives in memory at a time: first for the day's total energy (which fixes the quantum), then for sampling.
     public static func splats(captures: [CaptureRecord], sources: [LightSource], law: LightLaw,
                               isCancelled: () -> Bool = { false }) -> [Splat] {
         let sorted = insideRoom(captures, sources: sources).sorted { $0.date < $1.date }
         guard let bounds = roomBounds(sorted) else { return [] }
         let scale = dayScale(sorted)
-        var total: Float = 0
+        var lights: [CaptureLight] = []
         for capture in sorted {
             if isCancelled() { return [] }
-            total += volume(for: capture, sources: sources, bounds: bounds, dayScale: scale, law: law).totalEnergy
+            lights.append(light(for: capture, sources: sources, dayScale: scale, law: law))
+        }
+        var total: Float = 0
+        for light in lights {
+            if isCancelled() { return [] }
+            total += volume(of: light, bounds: bounds, law: law).totalEnergy
         }
         guard total > 0 else { return [] }
         let quantum = total / Float(max(law.splatBudget, 1))
         var all: [Splat] = []
-        for (layer, capture) in sorted.enumerated() {
+        for (layer, light) in lights.enumerated() {
             if isCancelled() { return [] }
-            let v = volume(for: capture, sources: sources, bounds: bounds, dayScale: scale, law: law)
-            all.append(contentsOf: sample(v, quantum: quantum, layer: layer))
+            all.append(contentsOf: sample(volume(of: light, bounds: bounds, law: law), quantum: quantum, layer: layer))
         }
         return all
     }

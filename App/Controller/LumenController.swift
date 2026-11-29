@@ -785,9 +785,14 @@ final class LumenController: NSObject, ObservableObject {
         }
         voxels[id] = result.voxels
         var measured: [String: Float] = [:]
+        var colors: [String: Vec3] = [:]
+        var clipped: [String: Float] = [:]
         for (sourceID, value) in result.sourceLuminance { measured[sourceID.uuidString] = value }
+        for (sourceID, value) in result.sourceColor { colors[sourceID.uuidString] = value }
+        for (sourceID, value) in result.sourceClipped { clipped[sourceID.uuidString] = value }
         manifest.captures.append(CaptureInfo(id: id, date: date, whiteBalanceKelvin: Self.whiteBalanceKelvin,
-                                             voxelCount: result.voxels.count, sourceLuminance: measured))
+                                             voxelCount: result.voxels.count, sourceLuminance: measured,
+                                             sourceColor: colors, sourceClipped: clipped))
         saveManifest()
         timelinePosition = 1
         revealOnNextApply = true
@@ -845,6 +850,15 @@ final class LumenController: NSObject, ObservableObject {
 
     // MARK: Light field
 
+    /// Values keyed by source id strings (as stored in the manifest) → keyed by UUID.
+    private static func byID<T>(_ values: [String: T]?) -> [UUID: T] {
+        var out: [UUID: T] = [:]
+        for (key, value) in values ?? [:] {
+            if let id = UUID(uuidString: key) { out[id] = value }
+        }
+        return out
+    }
+
     static func timeOfDay(_ date: Date) -> Date {
         let start = Calendar.current.startOfDay(for: date)
         return Date(timeIntervalSinceReferenceDate: date.timeIntervalSince(start))
@@ -853,12 +867,11 @@ final class LumenController: NSObject, ObservableObject {
     private func rebuild() {
         let captures: [CaptureRecord] = manifest.captures.compactMap { info in
             guard let v = voxels[info.id] else { return nil }
-            var measured: [UUID: Float] = [:]
-            for (key, value) in info.sourceLuminance ?? [:] {
-                if let id = UUID(uuidString: key) { measured[id] = value }
-            }
             return CaptureRecord(id: info.id, date: Self.timeOfDay(info.date),
-                                 whiteBalanceKelvin: info.whiteBalanceKelvin, voxels: v, sourceLuminance: measured)
+                                 whiteBalanceKelvin: info.whiteBalanceKelvin, voxels: v,
+                                 sourceLuminance: Self.byID(info.sourceLuminance),
+                                 sourceColor: Self.byID(info.sourceColor),
+                                 sourceClipped: Self.byID(info.sourceClipped))
         }
         layerDates = captures.map(\.date).sorted()
         buildTask?.cancel()

@@ -10,6 +10,10 @@ struct CaptureInfo: Codable, Identifiable, Equatable {
     var voxelCount: Int
     /// How bright each marked source looked during the scan (keys: source ids).
     var sourceLuminance: [String: Float]?
+    /// Each source's colour during the scan (mean linear RGB of its unsaturated samples).
+    var sourceColor: [String: Vec3]?
+    /// Share of each source's samples that were saturated.
+    var sourceClipped: [String: Float]?
 }
 
 /// One room: its light sources, its moments and the law used to draw them.

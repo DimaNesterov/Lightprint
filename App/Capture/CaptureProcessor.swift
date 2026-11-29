@@ -34,22 +34,35 @@ struct CaptureResult {
     let voxels: [SurfaceVoxel]
     let frames: Int
     let exifFrames: Int
-    /// How bright each marked source looked to the camera (90th percentile, same units as surface radiance).
+    /// How bright each marked source looked to the camera (same units as surface radiance): the median of a
+    /// window's samples, the 90th percentile of a lamp's.
     let sourceLuminance: [UUID: Float]
+    /// Colour of each source: mean linear RGB of its unsaturated samples.
+    let sourceColor: [UUID: Vec3]
+    /// Share of each source's samples that were saturated.
+    let sourceClipped: [UUID: Float]
 }
 
-/// Measures how bright one marked source itself looks: camera pixels over the window's rectangle (sky, blinds,
-/// street) or around the lamp, skipping pixels where something stands in front of it. Kept as a log histogram.
+/// Measures how bright one marked source itself looks, and its colour: camera pixels over the window's
+/// rectangle (sky, blinds, street) or around the lamp, skipping pixels where something stands in front of it and,
+/// for a window, pixels on or around a marked lamp (a lamp beside the window, or mirrored in the glass at dusk).
+/// Brightness is kept as a log histogram.
 private struct SourceProbe {
     let id: UUID
     let isLamp: Bool
     let points: [Vec3]
+    /// Marked lamps: a window's pixels within 25 cm of one are not the window.
+    let lamps: [Vec3]
     var histogram = [Int32](repeating: 0, count: 250)   // log10(luminance) from −6 to +4, 25 bins per decade
     var count = 0
+    var clippedCount = 0
+    var colorSum = Vec3.zero
+    var colorCount = 0
 
-    init(source: LightSource) {
+    init(source: LightSource, lamps: [Vec3]) {
         id = source.id
         isLamp = source.kind == .lamp
+        self.lamps = source.kind == .window ? lamps : []
         if source.kind == .lamp {
             points = [source.points[0]]
         } else if let w = source.windowPlane {
@@ -67,10 +80,18 @@ private struct SourceProbe {
         }
     }
 
-    mutating func add(_ luminance: Float) {
+    /// `radiance`: linear RGB divided by the exposure.
+    mutating func add(_ radiance: Vec3, clipped: Bool) {
+        let luminance = Colorimetry.luminance(radiance)
         let b = Int(((log10(max(luminance, 1e-7)) + 6) * 25).rounded(.down))
         histogram[min(max(b, 0), histogram.count - 1)] += 1
         count += 1
+        if clipped {
+            clippedCount += 1
+        } else {
+            colorSum += radiance
+            colorCount += 1
+        }
     }
 
     func percentile(_ q: Float) -> Float? {
@@ -83,6 +104,13 @@ private struct SourceProbe {
         }
         return nil
     }
+
+    /// A window: the median (a mirrored lamp or a street light does not lift it). A lamp: the 90th percentile.
+    var level: Float? { percentile(isLamp ? 0.9 : 0.5) }
+
+    var color: Vec3? { colorCount >= 10 ? colorSum / Float(colorCount) : nil }
+
+    var clippedShare: Float { count > 0 ? Float(clippedCount) / Float(count) : 0 }
 }
 
 /// Turns the frames of a room scan into surface cells: every high-confidence LiDAR pixel becomes a world point,
@@ -102,7 +130,8 @@ final class CaptureProcessor {
 
     init(cellSize: Float, sources: [LightSource]) {
         accumulator = SurfaceAccumulator(cellSize: cellSize)
-        probes = sources.map(SourceProbe.init(source:))
+        let lamps = sources.filter { $0.kind == .lamp }.map { $0.points[0] }
+        probes = sources.map { SourceProbe(source: $0, lamps: lamps) }
     }
 
     /// Whether another frame can be queued now (the frame is dropped otherwise).
@@ -144,12 +173,18 @@ final class CaptureProcessor {
     func finish(completion: @escaping @MainActor (CaptureResult) -> Void) {
         queue.async {
             var sourceLuminance: [UUID: Float] = [:]
+            var sourceColor: [UUID: Vec3] = [:]
+            var sourceClipped: [UUID: Float] = [:]
             for probe in self.probes {
-                if let p90 = probe.percentile(0.9) { sourceLuminance[probe.id] = p90 }
+                guard let level = probe.level else { continue }
+                sourceLuminance[probe.id] = level
+                sourceClipped[probe.id] = probe.clippedShare
+                if let color = probe.color { sourceColor[probe.id] = color }
             }
             let result = CaptureResult(voxels: self.accumulator.voxels(minSamples: 2),
                                        frames: self.framesProcessed, exifFrames: self.exifFrames,
-                                       sourceLuminance: sourceLuminance)
+                                       sourceLuminance: sourceLuminance, sourceColor: sourceColor,
+                                       sourceClipped: sourceClipped)
             DispatchQueue.main.async { MainActor.assumeIsolated { completion(result) } }
         }
     }
@@ -224,6 +259,11 @@ final class CaptureProcessor {
                     if let hit = f.geometry.project(world: w) { samples.append((hit.pixel, hit.depth)) }
                 }
             }
+            // Marked lamps as seen in this frame: pixels within 25 cm of one are the lamp, not the window.
+            var lampDiscs: [(pixel: SIMD2<Float>, radius: Float)] = []
+            for lamp in probes[p].lamps {
+                if let hit = f.geometry.project(world: lamp) { lampDiscs.append((hit.pixel, f.geometry.fx * 0.25 / hit.depth)) }
+            }
             for sample in samples {
                 let px = sample.pixel
                 guard px.x >= 0, px.y >= 0, px.x < Float(imgW), px.y < Float(imgH) else { continue }
@@ -231,11 +271,15 @@ final class CaptureProcessor {
                 let dx = min(Int(px.x / sx), dW - 1), dy = min(Int(px.y / sy), dH - 1)
                 let front = dBase.advanced(by: dy * dStride).assumingMemoryBound(to: Float32.self)[dx]
                 if front.isFinite, front > 0.1, front < sample.depth - 0.3 { continue }
+                // A lamp next to the window (or its reflection in the glass right behind it) is not the window.
+                if lampDiscs.contains(where: { ((px - $0.pixel) * (px - $0.pixel)).sum() < $0.radius * $0.radius }) { continue }
                 let ui = Int(px.x), vi = Int(px.y)
+                let luma = yPtr[vi * yStride + ui]
                 let cIndex = (vi / 2) * cStride + (ui / 2) * 2
-                let rgb = Colorimetry.rgb(y: yPtr[vi * yStride + ui], cb: cPtr[cIndex], cr: cPtr[cIndex + 1])
+                let rgb = Colorimetry.rgb(y: luma, cb: cPtr[cIndex], cr: cPtr[cIndex + 1])
+                let clipped = luma >= 250 || rgb.x >= 0.995 || rgb.y >= 0.995 || rgb.z >= 0.995
                 let linear = Vec3(Colorimetry.linearize(rgb.x), Colorimetry.linearize(rgb.y), Colorimetry.linearize(rgb.z))
-                probes[p].add(Colorimetry.luminance(linear) / scale)
+                probes[p].add(linear / scale, clipped: clipped)
             }
         }
         framesProcessed += 1

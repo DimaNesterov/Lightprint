@@ -37,6 +37,10 @@ noon to a lamp at night, so moments can be compared directly.
 4. **Sources.** During the scan the app also reads the camera pixels inside each window's rectangle and
    around each lamp, skipping pixels where something stands in front. This tells a bright sky from closed
    blinds.
+   - A window's brightness is the median of its pixels, a lamp's the 90th percentile. Pixels on or around a
+     marked lamp don't count for a window, so a lamp beside the glass, or mirrored in it at dusk, does not
+     make the window bright.
+   - The app also keeps each source's colour (from its unclipped pixels) and how much of it was clipped.
 
 ### The light law
 
@@ -47,9 +51,21 @@ For every moment:
 2. **Which sources shine.** A window or lamp casts rays only if it is itself at least 4× brighter than the
    room's median surface in that moment. A dark window at night, or a dim screen marked as a lamp, casts
    nothing.
-3. **Direct light.** A cell brighter than 1.5× the median is directly lit. Its excess light is shared
-   between the shining sources by `brightness × area / distance²`. Light that no shining source explains
-   gets no rays.
+3. **Direct light.** A cell brighter than 1.5× the median is directly lit. When more than one source shines,
+   its excess light is split between them by physics fitted to the moment:
+   - For every cell, the light each source could give it, with a line of sight through the scanned surfaces.
+     A lamp gives `|cos| / r²`. A window gives its measured brightness × its form factor (how much of the
+     cell's view it fills). A diffuse window can't light a surface brighter than that times the surface's
+     albedo, so a dim evening sky can't take the light of a lamp beside it.
+   - Direct sun is a parallel beam. It is found from the bright patch shaped like the window, with a sharp
+     edge. The beam is kept only if it explains the light clearly better than the room without it.
+   - One robust fit gives every source its power: luminance ≈ Σ power × geometry + ambient. A window's power
+     is an albedo, at most 0.9, unless the window itself was clipped.
+   - Each cell's light goes to the sources in proportion to what they give it there. Light that no shining
+     source explains gets no rays.
+   - Colour doesn't decide who lit what, because a beige wall would pass for lamp light. A ray takes the
+     colour of the surface it lights where its source dominates there, and the source's own measured colour
+     where the source adds only a little.
 4. **Rays.** Lit cells form one ray when they share a direction from a lamp (6° bins), or when they cross a
    window in the same 12 cm cell with the same direction. Only the first surface along a ray is lit; the
    rest lies in its shadow.
@@ -131,6 +147,7 @@ LumenCore/              light law as a Swift package, platform-independent, with
   Capture.swift         surface cells, clipping-aware accumulation
   LightField.swift      source gating, rays and beams, ambient light, quantum sampling,
                         timeline, alignment
+  LightSplit.swift      who lit what: geometry, sun beams, the fit of source powers
   RoomRegistration.swift  finding a room again from LiDAR geometry
 App/
   Capture/              camera settings, scan processing, source brightness probes, geometry probe
@@ -155,7 +172,8 @@ prototype/              Python model of the law on a synthetic room
   moment turn grey.
 - The big button starts and stops a scan.
 - **Accumulate** / **Moment** and ▶ on the timeline.
-- The eye button hides every control for a clean screen recording. A tap anywhere brings them back.
+- The eye button hides the controls for a clean screen recording in two steps: first everything except ▶,
+  so the light can be filmed as it is drawn in, then everything. A tap anywhere brings them back.
 - The room name opens the room menu: new room, delete moments, reset, switch rooms.
 
 ## Limitations
@@ -164,6 +182,9 @@ prototype/              Python model of the law on a synthetic room
   as warm light.
 - Clipped highlights, such as a bulb or a sun patch, only give a lower bound.
 - The direction of direct light comes from the marked sources. Light from an unmarked source gets no rays.
+- The split of light between sources treats a lamp as a point and a window as diffuse sky plus at most one
+  sun beam. A lamp with a deep shade, or sun reflected from a building across the street, is only
+  approximated.
 - Rays model where the light travels; they are not a simulation of scattering in air. The figure shows what
   the measured surfaces imply.
 - LiDAR reaches about 5 m. Everything depends on ARKit tracking: in poor light the scan can drift.
